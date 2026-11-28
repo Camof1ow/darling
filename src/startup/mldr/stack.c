@@ -65,10 +65,37 @@ void elfcalls_make(struct elf_calls* calls);
 // C library has no registered rseq area. dyld uses it for the CPU number reads
 // of a macOS shared cache.
 #define MLDR_RSEQ_CPU_KEY "darling_rseq_cpu_offset="
-#define MLDR_APPLEP_COUNT 7
+#define MLDR_APPLEP_COUNT 8
 #define MLDR_TSD_SLOT_SIZE (sizeof(MLDR_TSD_SLOT_KEY) + 2 * sizeof(unsigned long))
 #define MLDR_ELFCALLS_SIZE_SIZE (sizeof(MLDR_ELFCALLS_SIZE_KEY) + 2 * sizeof(size_t))
 #define MLDR_RSEQ_CPU_SIZE (sizeof(MLDR_RSEQ_CPU_KEY) + 2 * sizeof(unsigned long))
+// x86sim-arm64: XNU kern_exec.c가 넣는 "executable_boothash=<SHA1 40자리 hex>"(실행 파일·부팅 세션별 값).
+// iOS 27 libsystem_malloc의 xzone 초기화가 이것이 없으면 "couldn't find executable_boothash"로 멈춘다.
+#define MLDR_BOOTHASH_KEY "executable_boothash="
+#define MLDR_BOOTHASH_SIZE (sizeof(MLDR_BOOTHASH_KEY) + 40)
+#ifndef MLDR_BOOTHASH_DEFINED
+#define MLDR_BOOTHASH_DEFINED
+// 부팅 ID와 실행 파일 경로로 만든 160비트 값(FNV-1a 64비트 세 번, 앞 40자리). 커널의 SHA1과 같은 값일 필요는
+// 없고, 같은 부팅에서 같은 실행 파일이면 같은 값이면 된다(dyld도 실행 파일별 부팅 토큰으로 쓴다).
+static void mldr_boothash(const char* path, char* out, size_t outsize)
+{
+	char boot_id[64] = {0};
+	FILE* f = fopen("/proc/sys/kernel/random/boot_id", "r");
+	if (f) {
+		if (!fgets(boot_id, sizeof(boot_id), f))
+			boot_id[0] = 0;
+		fclose(f);
+	}
+	unsigned long long h[3];
+	for (int k = 0; k < 3; k++) {
+		unsigned long long v = 0xcbf29ce484222325ULL ^ (unsigned long long)(k + 1);
+		for (const char* p = boot_id; *p; p++) v = (v ^ (unsigned char)*p) * 0x100000001b3ULL;
+		for (const char* p = path; *p; p++) v = (v ^ (unsigned char)*p) * 0x100000001b3ULL;
+		h[k] = v;
+	}
+	snprintf(out, outsize, MLDR_BOOTHASH_KEY "%016llx%016llx%08llx", h[0], h[1], h[2] >> 32);
+}
+#endif
 uintptr_t __darling_arm64_tsd_slot_offset(void);
 bool __darling_arm64_rseq_cpu_offset(intptr_t* offset);
 #else
@@ -76,6 +103,7 @@ bool __darling_arm64_rseq_cpu_offset(intptr_t* offset);
 #define MLDR_TSD_SLOT_SIZE 0
 #define MLDR_ELFCALLS_SIZE_SIZE 0
 #define MLDR_RSEQ_CPU_SIZE 0
+#define MLDR_BOOTHASH_SIZE 0
 #endif
 
 static struct elf_calls _elfcalls;
@@ -104,6 +132,8 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 	char __user* rseq_cpu_user = NULL;
 	char rseq_cpu[MLDR_RSEQ_CPU_SIZE] = {0};
 	intptr_t rseq_cpu_offset = 0;
+	char __user* boothash_user;
+	char boothash[MLDR_BOOTHASH_SIZE] = {0};
 #endif
 	char __user* applep_contents[MLDR_APPLEP_COUNT];
 
@@ -153,7 +183,7 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 	// `envc`-count pointers for env vars (+1 for NULL)
 	// `sizeof(applep_contents) / sizeof(*applep_contents)`-count pointers for applep arguments (already includes NULL)
 	// space for exepath, kernfd, and elfcalls
-	sp -= 1 + 1 + (lr->argc + 1) + (lr->envc + 1) + (sizeof(applep_contents) / sizeof(*applep_contents)) + user_long_count(exepath_len + sizeof(EXECUTABLE_PATH) + sizeof(kernfd) + sizeof(elfcalls) + MLDR_TSD_SLOT_SIZE + MLDR_ELFCALLS_SIZE_SIZE + MLDR_RSEQ_CPU_SIZE);
+	sp -= 1 + 1 + (lr->argc + 1) + (lr->envc + 1) + (sizeof(applep_contents) / sizeof(*applep_contents)) + user_long_count(exepath_len + sizeof(EXECUTABLE_PATH) + sizeof(kernfd) + sizeof(elfcalls) + MLDR_TSD_SLOT_SIZE + MLDR_ELFCALLS_SIZE_SIZE + MLDR_RSEQ_CPU_SIZE + MLDR_BOOTHASH_SIZE);
 
 	exepath_user = (char __user*) lr->stack_top - exepath_len - sizeof(EXECUTABLE_PATH);
 	memcpy(exepath_user, EXECUTABLE_PATH, sizeof(EXECUTABLE_PATH)-1);
@@ -189,16 +219,21 @@ void FUNCTION_NAME(const char* filepath, struct load_results* lr)
 		rseq_cpu_user = elfcalls_size_user - MLDR_RSEQ_CPU_SIZE;
 		memcpy(rseq_cpu_user, rseq_cpu, MLDR_RSEQ_CPU_SIZE);
 	}
+
+	mldr_boothash(executable_path, boothash, sizeof(boothash));
+	boothash_user = elfcalls_size_user - MLDR_RSEQ_CPU_SIZE - MLDR_BOOTHASH_SIZE;
+	memcpy(boothash_user, boothash, MLDR_BOOTHASH_SIZE);
 #endif
 
 	applep_contents[0] = exepath_user;
 	applep_contents[1] = kernfd_user;
 	applep_contents[2] = elfcalls_user;
 #if defined(__aarch64__)
-	applep_contents[3] = tsd_slot_user;
-	applep_contents[4] = elfcalls_size_user;
-	applep_contents[5] = rseq_cpu_user;
-	applep_contents[6] = NULL;
+	applep_contents[3] = boothash_user;
+	applep_contents[4] = tsd_slot_user;
+	applep_contents[5] = elfcalls_size_user;
+	applep_contents[6] = rseq_cpu_user;
+	applep_contents[7] = NULL;
 #else
 	applep_contents[3] = NULL;
 #endif
