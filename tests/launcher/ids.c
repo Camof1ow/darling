@@ -375,6 +375,24 @@ static void test_root_user(void)
 	free(ids.groups);
 }
 
+// /proc/self/uid_map texts: only a namespace that maps root alone to another id has an owner to report
+static void test_sole_root_mapping(void)
+{
+	unsigned long outer = 7;
+
+	CHECK(launcherSoleRootMapping("         0       1000          1\n", &outer) && outer == 1000);
+	CHECK(launcherSoleRootMapping("0 100 1", &outer) && outer == 100);
+	outer = 7;
+	CHECK(!launcherSoleRootMapping("         0          0 4294967295\n", &outer) && outer == 7);  // initial namespace
+	CHECK(!launcherSoleRootMapping("0 0 1\n", &outer));          // made by root
+	CHECK(!launcherSoleRootMapping("1000 1000 1\n", &outer));    // root not mapped
+	CHECK(!launcherSoleRootMapping("0 1000 2\n", &outer));       // more than root
+	CHECK(!launcherSoleRootMapping("0 1000 1\n1 100000 65536\n", &outer));  // subordinate ids too
+	CHECK(!launcherSoleRootMapping("", &outer));
+	CHECK(!launcherSoleRootMapping(NULL, &outer));
+	CHECK(outer == 7);
+}
+
 int main(void)
 {
 	test_save();
@@ -383,6 +401,7 @@ int main(void)
 	test_restore_root_ids();
 	test_drop_privileges();
 	test_root_user();
+	test_sole_root_mapping();
 
 	if (g_failures)
 	{

@@ -66,11 +66,15 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 
 char *prefix;
 uid_t g_originalUid, g_originalGid;
+// The user Darling's processes run as: the invoking user, or the owner of the user namespace (useNamespaceOwnerIds)
+static uid_t g_userUid;
+static gid_t g_userGid;
 bool g_fixPermissions = false;
 char g_workingDirectory[4096];
 static struct launcher_ids g_invokingIds;
 static enum launcher_mode g_mode = LAUNCHER_MODE_ROOT;
 static void refuseContainerOfAnotherMode(pid_t pid);
+static void useNamespaceOwnerIds(void);
 
 // Where the installation is: compiled in for the root mode, and for the unprivileged
 // modes wherever this executable lives (see launcherInstallPrefix()).
@@ -226,6 +230,10 @@ int main(int argc, char ** argv)
 	}
 	g_originalUid = g_invokingIds.uid;
 	g_originalGid = g_invokingIds.gid;
+	g_userUid = g_originalUid;
+	g_userGid = g_originalGid;
+	if (privilegedMode())
+		useNamespaceOwnerIds();
 
 	// darlingserver must start with real root ids, and creating namespaces needs
 	// them as well. From here on the launcher is fully root, so every step that
@@ -1180,11 +1188,11 @@ int connectToShellspawn(void)
 	return sockfd;
 }
 
-// Finds the invoking user's own account name, whatever ids this process has now, into g_loginName.
-// Prints why and returns false if there is none.
+// Finds the account name of the user Darling's processes run as (g_userUid), whatever ids this process has now,
+// into g_loginName. Prints why and returns false if there is none.
 static bool lookUpLoginName(void)
 {
-	struct passwd* pw = getpwuid(g_originalUid);
+	struct passwd* pw = getpwuid(g_userUid);
 	char loginBuffer[sizeof(g_loginName)] = "";
 	const char* userEnv = getenv("USER");
 	const char* lognameEnv = getenv("LOGNAME");
@@ -1197,9 +1205,9 @@ static bool lookUpLoginName(void)
 	}
 	{
 		struct passwd* byUser = (userEnv && userEnv[0]) ? getpwnam(userEnv) : NULL;
-		bool userIsUid = byUser != NULL && byUser->pw_uid == g_originalUid;
+		bool userIsUid = byUser != NULL && byUser->pw_uid == g_userUid;
 		struct passwd* byLogname = (lognameEnv && lognameEnv[0]) ? getpwnam(lognameEnv) : NULL;
-		bool lognameIsUid = byLogname != NULL && byLogname->pw_uid == g_originalUid;
+		bool lognameIsUid = byLogname != NULL && byLogname->pw_uid == g_userUid;
 
 		login = launcherPickLoginName(loginBuffer, userEnv, userIsUid, lognameEnv, lognameIsUid, getlogin());
 	}
@@ -1274,7 +1282,7 @@ void setupWorkingDir(int sockfd)
 void setupIDs(int sockfd)
 {
 	// In the rootless mode the user is the only id of the container's user namespace, and it is 0 there.
-	int ids[2] = { g_originalUid, g_originalGid };
+	int ids[2] = { g_userUid, g_userGid };
 
 	if (g_mode == LAUNCHER_MODE_ROOTLESS)
 		ids[0] = ids[1] = 0;
@@ -1425,6 +1433,38 @@ static bool writeProcFile(const char* path, const char* text)
 	if (fd >= 0)
 		close(fd);
 	return ok;
+}
+
+// x86Sim's userns mode runs this launcher as root of an unprivileged user namespace that maps only its owner
+// (`unshare -r`: uid_map "0 <user> 1"). Darling's processes are then the owner, as when the setuid launcher is
+// started by that user: as uid 0, macOS code takes root-only paths (libAccessibility in backboardd asked its own
+// AX server for the mobile user's settings and waited out a 1 s timeout per setting). On the Linux side they stay
+// root of the namespace (Darling's uid is darlingserver's record), and darlingserver keeps the namespace's ids,
+// which it switches to.
+static bool readProcFile(const char* path, char* buffer, size_t size)
+{
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	ssize_t got = fd >= 0 ? read(fd, buffer, size - 1) : -1;
+
+	if (fd >= 0)
+		close(fd);
+	if (got < 0)
+		return false;
+	buffer[got] = '\0';
+	return true;
+}
+
+static void useNamespaceOwnerIds(void)
+{
+	char uidMap[128], gidMap[128];
+	unsigned long uid, gid;
+
+	if (readProcFile("/proc/self/uid_map", uidMap, sizeof(uidMap)) && launcherSoleRootMapping(uidMap, &uid)
+		&& readProcFile("/proc/self/gid_map", gidMap, sizeof(gidMap)) && launcherSoleRootMapping(gidMap, &gid))
+	{
+		g_userUid = (uid_t) uid;
+		g_userGid = (gid_t) gid;
+	}
 }
 
 static bool enterRootlessNamespaces(void)
@@ -1914,7 +1954,7 @@ void setupPrefix()
 
 	// create passwd, master.passwd, and group
 
-	passwd_entry = getpwuid(g_originalUid);
+	passwd_entry = getpwuid(g_userUid);
 	if (!passwd_entry) {
 		fprintf(stderr, "Failed to find Linux /etc/passwd entry for current user\n");
 		exit(1);
@@ -2096,7 +2136,7 @@ static void ensureAdminGroup(void)
 	size_t lineCapacity = 0;
 	bool found = false;
 	bool endsWithNewline = true;
-	struct passwd* owner = getpwuid(g_originalUid);
+	struct passwd* owner = getpwuid(g_userUid);
 
 	if (!owner)
 		return;
@@ -2138,6 +2178,70 @@ static void ensureAdminGroup(void)
 	fclose(file);
 }
 
+// The account of the user Darling's processes run as, in a prefix that lacks it: one made before
+// useNamespaceOwnerIds() in x86Sim's userns mode has root's account in its place. Written as setupPrefix()
+// writes it; files that are not regular (linked to the host's database) are left alone.
+static bool accountFileHasId(const char* name, unsigned long id, bool* regular)
+{
+	char path[4096];
+	struct stat st;
+	FILE* file;
+	char* line = NULL;
+	size_t lineCapacity = 0;
+	bool found = false;
+
+	snprintf(path, sizeof(path), "%s/private/etc/%s", prefix, name);
+	*regular = lstat(path, &st) == 0 && S_ISREG(st.st_mode);
+	if (!*regular || !(file = fopen(path, "r")))
+		return false;
+	while (!found && getline(&line, &lineCapacity, file) != -1)
+	{
+		// name:password:id:...
+		char* field = strchr(line, ':');
+		field = field ? strchr(field + 1, ':') : NULL;
+		found = line[0] != '#' && field && strtoul(field + 1, NULL, 10) == id;
+	}
+	free(line);
+	fclose(file);
+	return found;
+}
+
+static void appendAccountLine(const char* name, const char* text)
+{
+	char path[4096];
+	FILE* file;
+
+	snprintf(path, sizeof(path), "%s/private/etc/%s", prefix, name);
+	if (!(file = fopen(path, "a")))
+		return;
+	fputs(text, file);
+	fclose(file);
+}
+
+static void ensureUserAccount(void)
+{
+	struct passwd* pw = getpwuid(g_userUid);
+	char text[1024];
+	bool regular;
+
+	if (!pw || pw->pw_uid == 0 || accountFileHasId("passwd", pw->pw_uid, &regular) || !regular)
+		return;
+	snprintf(text, sizeof(text), "%s:*:%d:%d:Darling User:/Users/%s:/bin/zsh\n", pw->pw_name, pw->pw_uid, pw->pw_gid, pw->pw_name);
+	appendAccountLine("passwd", text);
+	if (!accountFileHasId("master.passwd", pw->pw_uid, &regular) && regular)
+	{
+		snprintf(text, sizeof(text), "%s:*:%d:%d::0:0:Darling User:/Users/%s:/bin/zsh\n", pw->pw_name, pw->pw_uid, pw->pw_gid, pw->pw_name);
+		appendAccountLine("master.passwd", text);
+	}
+	if (!accountFileHasId("group", pw->pw_gid, &regular) && regular)
+	{
+		snprintf(text, sizeof(text), "%s:*:%d:%s\n", pw->pw_name, pw->pw_gid, pw->pw_name);
+		appendAccountLine("group", text);
+	}
+	snprintf(text, sizeof(text), "%s/Users/%s", prefix, pw->pw_name);
+	mkdir(text, 0755);
+}
+
 void ensureSystemAccounts()
 {
 	// The account files belong to the user who owns the prefix.
@@ -2147,6 +2251,7 @@ void ensureSystemAccounts()
 	addMissingAccounts(ACCOUNT_FILE_MASTER_PASSWD, "master.passwd");
 	addMissingAccounts(ACCOUNT_FILE_GROUP, "group");
 	ensureAdminGroup();
+	ensureUserAccount();
 
 	restoreRootIds();
 }

@@ -63,4 +63,9 @@ bool launcherRestoreRootIds(void);
 // root -> dropped.
 bool launcherDropPrivileges(const struct launcher_ids* ids);
 
+// The outer id behind root in a user namespace that maps only that one id, as an unprivileged user gets with
+// `unshare -r` (x86Sim's userns mode): `map` is the text of /proc/self/uid_map or gid_map, "0 <outer> 1".
+// False for any other map, such as the initial namespace's "0 0 4294967295" or one made by root.
+bool launcherSoleRootMapping(const char* map, unsigned long* outer);
+
 #endif

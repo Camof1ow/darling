@@ -19,6 +19,7 @@ along with Darling.  If not, see <http://www.gnu.org/licenses/>.
 
 #include <grp.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 #include "launcher-ids.h"
@@ -171,5 +172,19 @@ bool launcherDropPrivileges(const struct launcher_ids* ids)
 	if (uid != 0 && gid != 0 && setresgid((gid_t) -1, 0, (gid_t) -1) == 0)
 		return false;
 
+	return true;
+}
+
+bool launcherSoleRootMapping(const char* map, unsigned long* outer)
+{
+	unsigned long inside, out, count;
+	int used = 0;
+
+	if (!map || sscanf(map, " %lu %lu %lu %n", &inside, &out, &count, &used) != 3 || used == 0)
+		return false;
+	// one line only, mapping root alone to an id other than root's
+	if (map[used] != '\0' || inside != 0 || count != 1 || out == 0)
+		return false;
+	*outer = out;
 	return true;
 }
