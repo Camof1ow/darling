@@ -450,6 +450,14 @@ int main(int argc, char** argv, char** envp)
 	arm64_reexec(filename, argv, envp, &mldr_load_results);
 	const char* arm64_exe = arm64_host_setup(&mldr_load_results);
 #endif
+#ifdef __aarch64__
+	// x86sim-arm64: execve(mldr, ...)로 뜬 프로세스의 Linux 이름(comm)이 전부 "mldr"였다. x86_64의 arm64_host_setup처럼
+	// 프로그램 이름을 쓴다(x86Sim 런처가 comm == "launchd_sim"으로 폰을 찾고, 프로세스 목록·로그도 이 이름을 쓴다).
+	{
+		const char* base = strrchr(filename, '/');
+		prctl(PR_SET_NAME, base ? base + 1 : filename, 0, 0, 0);
+	}
+#endif
 
 #ifdef __i386__
 	load(filename, CPU_TYPE_X86, false, argv, &mldr_load_results); // accept i386 only
